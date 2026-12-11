@@ -1,0 +1,10 @@
+架构/
+├── GUI/
+├── terminal/
+├── service/
+├── windows_specified/
+├── linux_specified/
+└── storage/
+    ├── csv_for_work_input/
+    ├── csv_for_output/
+    └── sqlite_database_for_running/
