@@ -1,0 +1,6 @@
+/tmp/
+/release/
+/target/
+/架构/文本文件.txt
+__pycache__/
+*.py[cod]

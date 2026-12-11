@@ -1,0 +1,19 @@
+[Unit]
+Description=Bilibili Metadata Collector (headless)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/opt/metadata-collector
+Environment=TMPDIR=/opt/metadata-collector/tmp TMP=/opt/metadata-collector/tmp TEMP=/opt/metadata-collector/tmp
+ExecStart=/opt/metadata-collector/collector --collector-daemon
+Restart=on-failure
+RestartSec=5s
+Nice=10
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
