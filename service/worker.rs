@@ -94,7 +94,7 @@ pub async fn run(root: &Path, mut commands: mpsc::Receiver<Request>) -> Result<(
     loop {
         tokio::select! { biased;
             command=commands.recv()=> match command {Some((command,reply))=>{let _=reply.send(w.handle(command));},None=>break},
-            event=outcomes.recv()=> if let Some((i,serial,outcome))=event { w.finish(i,serial,outcome); },
+            event=outcomes.recv()=> if let Some((i,serial,outcome))=event { w.finish(i,serial,outcome)?; },
             _=tick.tick(), if w.running => w.pump(&events)?,
         }
     }
@@ -208,12 +208,12 @@ impl Worker {
         }
         Ok(())
     }
-    fn finish(&mut self, i: usize, serial: u64, outcome: Outcome) {
+    fn finish(&mut self, i: usize, serial: u64, outcome: Outcome) -> Result<()> {
         let Some(slot) = self.slots.get_mut(i) else {
-            return;
+            return Ok(());
         };
         if slot.job_id != Some(serial) {
-            return;
+            return Ok(());
         }
         slot.job_id = None;
         slot.handle = None;
@@ -231,8 +231,22 @@ impl Worker {
                 slot.due = Instant::now() + PACE;
             }
             Err(error) => {
-                let delay = Duration::from_secs(self.wait[slot.failures]).max(error.retry_after);
-                slot.failures = (slot.failures + 1).min(self.wait.len() - 1);
+                let delay = if let Some(code) = error.unavailable_code {
+                    self.store.mark_unavailable(aid, code)?;
+                    slot.task = None;
+                    slot.failures = 0;
+                    PACE.max(error.retry_after)
+                } else {
+                    // Do not hand a task to a different lane during a server-requested cooldown.
+                    if !error.throttled && error.retry_after.is_zero() {
+                        self.store.defer(aid, stage)?;
+                        slot.task = None;
+                    }
+                    let delay =
+                        Duration::from_secs(self.wait[slot.failures]).max(error.retry_after);
+                    slot.failures = (slot.failures + 1).min(self.wait.len() - 1);
+                    delay
+                };
                 slot.due = Instant::now()
                     .checked_add(delay)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(31_536_000));
@@ -243,6 +257,7 @@ impl Worker {
                     .as_secs();
             }
         }
+        Ok(())
     }
 }
 
@@ -277,7 +292,7 @@ mod tests {
         };
         worker.handle(Command::Stop)?;
         worker.handle(Command::Start)?;
-        worker.finish(0, 1, Ok(vec!["0".into()]));
+        worker.finish(0, 1, Ok(vec!["0".into()]))?;
         assert_eq!(worker.store.next(&[])?, Some((1, 1)));
         assert_eq!(worker.store.counts()?, (0, 1));
         worker.slots[0].due = Instant::now() + Duration::from_secs(1);
@@ -286,7 +301,7 @@ mod tests {
         assert!(worker.running);
         worker.slots[0].task = Some((1, 1));
         worker.slots[0].job_id = Some(2);
-        worker.finish(0, 2, Ok(vec!["0".into()]));
+        worker.finish(0, 2, Ok(vec!["0".into()]))?;
         assert_eq!(worker.store.counts()?, (1, 1));
         Ok(())
     }
@@ -314,11 +329,11 @@ mod tests {
         worker.finish(
             0,
             1,
-            Err(acquire::Failure {
-                reason: "HTTP 429".into(),
-                retry_after: Duration::from_secs(30),
-            }),
-        );
+            Err(acquire::Failure::http(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                Duration::from_secs(30),
+            )),
+        )?;
         assert!(worker.slots[0].due >= before + Duration::from_secs(30));
         assert_eq!(worker.slots[0].view.error, "HTTP 429");
         assert_eq!(worker.slots[1].due, second_due);
@@ -326,6 +341,57 @@ mod tests {
         worker.handle(Command::Threads(1))?;
         assert_eq!(worker.slots.len(), 1);
         assert_eq!(worker.slots[0].task, Some((1, 2)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_failures_move_to_persistent_tail_without_clearing_pending_stages()
+    -> Result<()> {
+        let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp");
+        let directory = tempfile::tempdir_in(tmp)?;
+        let source = directory.path().join("tasks.csv");
+        let header = include_str!("../架构/表1.csv").lines().next().unwrap();
+        let row = |aid, title| {
+            format!("{aid},确认有效,1,{title},2026/01/01/00/00/00,,a,0,0,0,0,0,0,0,0,0\n")
+        };
+        fs::write(
+            &source,
+            format!("{header}\n{}{}{}", row(1, "t"), row(2, "t"), row(3, "t")),
+        )?;
+        let mut store = Store::open(directory.path())?;
+        store.import(&source)?;
+        let mut worker = Worker {
+            store,
+            client: reqwest::Client::new(),
+            slots: vec![Slot::new()],
+            running: true,
+            threads: 1,
+            wait: [5, 10, 30, 120, 300],
+            serial: 4,
+        };
+        for (id, aid, code) in [(1, 3, 12061), (2, 2, 62012), (3, 3, -404)] {
+            worker.slots[0].task = Some((aid, 1));
+            worker.slots[0].job_id = Some(id);
+            worker.finish(0, id, Err(acquire::Failure::business(code, Duration::ZERO)))?;
+            assert!(worker.slots[0].task.is_none());
+        }
+        assert_eq!(worker.store.next(&[])?, Some((1, 1)));
+        assert_eq!(worker.store.next(&[1])?, Some((2, 1)));
+        assert_eq!(worker.store.next(&[1, 2])?, Some((3, 1)));
+
+        worker.slots[0].task = Some((2, 1));
+        worker.slots[0].job_id = Some(4);
+        worker.finish(0, 4, Err(acquire::Failure::business(-352, Duration::ZERO)))?;
+        assert_eq!(worker.slots[0].task, Some((2, 1)));
+        assert_eq!(worker.store.next(&[1])?, Some((2, 1)));
+        drop(worker);
+
+        let mut reopened = Store::open(directory.path())?;
+        fs::write(&source, format!("{header}\n{}", row(2, "longer title")))?;
+        reopened.import(&source)?;
+        assert_eq!(reopened.counts()?, (0, 3));
+        assert_eq!(reopened.next(&[1])?, Some((2, 1)));
+        assert_eq!(reopened.next(&[1, 2])?, Some((3, 1)));
         Ok(())
     }
 }

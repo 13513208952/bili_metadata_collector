@@ -9,12 +9,33 @@ use std::{
 pub struct Failure {
     pub reason: String,
     pub retry_after: Duration,
+    pub throttled: bool,
+    pub unavailable_code: Option<i64>,
 }
 impl Failure {
     pub fn new(reason: impl ToString) -> Self {
         Self {
             reason: reason.to_string(),
             retry_after: Duration::ZERO,
+            throttled: false,
+            unavailable_code: None,
+        }
+    }
+    pub(super) fn http(status: reqwest::StatusCode, retry_after: Duration) -> Self {
+        Self {
+            reason: format!("HTTP {}", status.as_u16()),
+            retry_after,
+            throttled: matches!(status.as_u16(), 412 | 429),
+            unavailable_code: None,
+        }
+    }
+
+    pub(super) fn business(code: i64, retry_after: Duration) -> Self {
+        Self {
+            reason: format!("业务状态码 {code}"),
+            retry_after,
+            throttled: matches!(code, -352 | -799 | -412),
+            unavailable_code: None,
         }
     }
 }
@@ -46,21 +67,28 @@ pub async fn fetch(client: &Client, aid: i64, stage: u8) -> Result<Vec<String>, 
         })
         .unwrap_or_default();
     if !response.status().is_success() {
-        return Err(Failure {
-            reason: format!("HTTP {}", response.status().as_u16()),
-            retry_after,
-        });
+        return Err(Failure::http(response.status(), retry_after));
     }
-    let packet: Value = response.json().await.map_err(Failure::new)?;
-    match packet["code"].as_i64() {
-        Some(0) => shape(stage, aid, &packet["data"])
-            .ok_or_else(|| Failure::new("响应字段无效或与当前 AV 不符")),
-        Some(code) => Err(Failure {
-            reason: format!("业务状态码 {code}"),
-            retry_after,
-        }),
-        None => Err(Failure::new("无返回码")),
+    let result = async {
+        let packet: Value = response.json().await.map_err(Failure::new)?;
+        match packet["code"].as_i64() {
+            Some(0) => shape(stage, aid, &packet["data"])
+                .ok_or_else(|| Failure::new("响应字段无效或与当前 AV 不符")),
+            Some(12061) if stage == 2 => Ok(vec![crate::storage::COMMENTS_CLOSED.into()]),
+            Some(code @ (-404 | 62002 | 62004 | 62012)) if stage == 0 => {
+                let mut failure = Failure::business(code, retry_after);
+                failure.unavailable_code = Some(code);
+                Err(failure)
+            }
+            Some(code) => Err(Failure::business(code, retry_after)),
+            None => Err(Failure::new("无返回码")),
+        }
     }
+    .await;
+    result.map_err(|mut error| {
+        error.retry_after = retry_after;
+        error
+    })
 }
 
 fn date(v: &Value) -> Option<String> {

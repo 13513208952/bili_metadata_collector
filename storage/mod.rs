@@ -7,6 +7,7 @@ mod sqlite;
 
 use crate::Result;
 pub use sqlite::Store;
+pub(crate) const COMMENTS_CLOSED: &str = "UP主已关闭评论区";
 use std::{fs::File, path::Path};
 
 const FIELDS: usize = 14;
@@ -38,7 +39,7 @@ fn valid(field: usize, value: &str) -> bool {
         }
         6..=11 => s.parse::<u64>().is_ok(),
         3 | 13 => s == "0" || (s.starts_with('(') && s.ends_with(')')),
-        12 => s == "0" || (s.starts_with('[') && s.ends_with(']')),
+        12 => s == "0" || s == COMMENTS_CLOSED || (s.starts_with('[') && s.ends_with(']')),
         _ => true,
     }
 }

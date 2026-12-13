@@ -1,0 +1,62 @@
+name: Release build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default 1.97.1
+      - run: bash linux_specified/build.sh
+      - run: |
+          export CARGO_HOME="$PWD/tmp/cargo-home" CARGO_TARGET_DIR="$PWD/tmp/build" TMPDIR="$PWD/tmp/scratch"
+          cargo test --locked --lib
+          python3 terminal/verify.py release/linux/collector
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries
+          path: release/linux/
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default 1.97.1
+      - run: ./windows_specified/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: release/windows/collector.exe
+          if-no-files-found: error
+  package:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default 1.97.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-binaries
+          path: release/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-binaries
+          path: release/windows
+      - run: |
+          mkdir -p tmp/scratch
+          chmod +x release/linux/collector release/linux/collector-gui
+          python3 linux_specified/package.py
+          cd release
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            release/*.tar.gz
+            release/*.zip
+            release/SHA256SUMS
+          if-no-files-found: error

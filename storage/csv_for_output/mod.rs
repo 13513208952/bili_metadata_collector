@@ -12,7 +12,7 @@ impl Store {
             file.write_all(b"\xef\xbb\xbf")?;
             let mut out = csv::Writer::from_writer(file);
             out.write_record(&header()?)?;
-            let mut q = self.db.prepare(&format!("SELECT av,validity,{VIDEO_COLUMNS} FROM video WHERE validity IN ('','确认有效') AND mask=0 ORDER BY av DESC"))?;
+            let mut q = self.db.prepare(&format!("SELECT av,validity,{VIDEO_COLUMNS} FROM video WHERE (validity IN ('','确认有效') AND mask=0) OR validity IN ('疑似-404','疑似62002','疑似62004','疑似62012') ORDER BY av DESC"))?;
             let mut rows = q.query([])?;
             let mut count = 0u64;
             while let Some(row) = rows.next()? {
@@ -27,6 +27,9 @@ impl Store {
             out.flush()?;
             Ok(count)
         })?;
-        Ok(format!("导出 {count} 个完整 AV：{}", path.display()))
+        Ok(format!(
+            "导出 {count} 个完整或待复核 AV：{}",
+            path.display()
+        ))
     }
 }

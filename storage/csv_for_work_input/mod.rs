@@ -18,7 +18,7 @@ impl Store {
                 "SELECT validity,{VIDEO_COLUMNS} FROM video WHERE av=?"
             ))?;
             let mut upsert = tx.prepare(&format!(
-                "INSERT OR REPLACE INTO video(av,validity,mask,{VIDEO_COLUMNS}) VALUES({})",
+                "INSERT OR REPLACE INTO video(av,validity,mask,{VIDEO_COLUMNS},queue_position) VALUES({},COALESCE((SELECT queue_position FROM video WHERE av=?1),0))",
                 ["?"; FIELDS + 3].join(",")
             ))?;
             for (index, record) in input.records().enumerate() {
@@ -41,15 +41,32 @@ impl Store {
                     .map(|(_, f)| f.clone())
                     .unwrap_or_else(|| vec![String::new(); FIELDS]);
                 let mut dirty = false;
+                const REPLIES: usize = 10;
+                const COMMENTS: usize = 12;
                 for (i, new) in record.iter().skip(2).enumerate() {
-                    dirty |= merge(i, &mut fields[i], new);
+                    if i != REPLIES {
+                        dirty |= merge(i, &mut fields[i], new);
+                    }
                 }
-                let validity = if record[1].trim().is_empty() {
-                    old.as_ref()
-                        .map(|(validity, _)| validity.as_str())
-                        .unwrap_or("")
+                let replies = if fields[COMMENTS].trim() == super::COMMENTS_CLOSED {
+                    "0"
                 } else {
-                    record[1].trim()
+                    &record[REPLIES + 2]
+                };
+                dirty |= merge(REPLIES, &mut fields[REPLIES], replies);
+                let old_validity = old
+                    .as_ref()
+                    .map(|(validity, _)| validity.as_str())
+                    .unwrap_or("");
+                let incoming = record[1].trim();
+                let validity = if incoming.is_empty()
+                    || old_validity
+                        .strip_prefix("疑似")
+                        .is_some_and(|code| code.parse::<i64>().is_ok())
+                {
+                    old_validity
+                } else {
+                    incoming
                 };
                 if let Some((old_validity, _)) = &old {
                     existing += 1;
